@@ -20,16 +20,15 @@ jobs:
       TAG: ${{ inputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Download engine and voices
+      - name: Download engine and Libri
         run: |
           set -euo pipefail
           base=https://github.com/k2-fsa/sherpa-onnx/releases/download
           curl -fL --retry 3 -o engine.tar.bz2 "$base/v$SHERPA/sherpa-onnx-v$SHERPA-android.tar.bz2"
           mkdir engine && tar xjf engine.tar.bz2 -C engine
-          for v in vits-piper-en_US-amy-low vits-piper-en_US-libritts_r-medium sherpa-onnx-supertonic-3-tts-int8-2026-05-11; do
-            curl -fL --retry 3 -o "$v.tar.bz2" "$base/tts-models/$v.tar.bz2"
-            tar xjf "$v.tar.bz2"
-          done
+          v=vits-piper-en_US-libritts_r-medium-fp16
+          curl -fL --retry 3 -o "$v.tar.bz2" "$base/tts-models/$v.tar.bz2"
+          tar xjf "$v.tar.bz2"
       - name: Zip and write voices.json
         run: |
           cat > pack.py <<'PY'
@@ -61,28 +60,24 @@ jobs:
                   libs.append((found[0], lib))
               engines[abi] = pack(f"engine-{abi}.zip", libs)
 
-          voices = []
-          for folder, vid, name, desc, ram in (
-              ("vits-piper-en_US-amy-low", "amy", "Light: Amy", "Clear female English voice. Lighter download.", 2000),
-              ("vits-piper-en_US-libritts_r-medium", "libri", "Standard: Libri", "Fuller, smoother English voice. Larger download.", 3000),
-              ("sherpa-onnx-supertonic-3-tts-int8-2026-05-11", "elite", "Elite: Supertonic 3",
-               "Most natural, computer-generated voice for strong phones. Use is subject to the OpenRAIL-M licence.", 6000),
-          ):
-              root = Path(folder)
-              files = [(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob("*"))
-                       if p.is_file() and "test_wavs" not in p.parts]
-              entry = {"id": vid, "name": name, "description": desc, "engine": "sherpa", "minRamMb": ram}
-              entry.update(pack(f"voice-{vid}.zip", files))
-              voices.append(entry)
+          root = Path("vits-piper-en_US-libritts_r-medium-fp16")
+          # English only needs the English espeak dictionary
+          files = [(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob("*"))
+                   if p.is_file() and "test_wavs" not in p.parts
+                   and not (p.name.endswith("_dict") and p.name != "en_dict")]
+          libri = {"id": "libri", "name": "Standard: Libri",
+                   "description": "Fuller, smoother English voice.",
+                   "engine": "sherpa", "minRamMb": 3000}
+          libri.update(pack("voice-libri.zip", files))
 
-          manifest = {"sherpaVersion": os.environ["SHERPA"], "engines": engines, "voices": voices}
+          manifest = {"sherpaVersion": os.environ["SHERPA"], "engines": engines, "voices": [libri]}
           Path("out/voices.json").write_text(json.dumps(manifest, indent=2))
           print(json.dumps(manifest, indent=2))
           PY
           python3 pack.py
       - name: Publish release
         run: |
-          notes="Downloadable lecture voice files. Engine: sherpa-onnx $SHERPA (Apache-2.0), ONNX Runtime (MIT). Voice licences are in the voice zips; Supertonic 3 is OpenRAIL-M, with use restrictions: https://huggingface.co/Supertone/supertonic-3. espeak-ng data is GPL-3.0."
+          notes="Downloadable lecture voice files. Engine: sherpa-onnx $SHERPA (Apache-2.0), ONNX Runtime (MIT). The voice licence is in the voice zip. espeak-ng data is GPL-3.0."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$TAG" --notes "$notes" --repo "$GITHUB_REPOSITORY"
