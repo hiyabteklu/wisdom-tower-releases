@@ -31,6 +31,59 @@ jobs:
           tar xjf "$v.tar.bz2"
       - name: Zip and write voices.json
         run: |
+          cat > fp16.py <<'PY'
+          import numpy as np
+          from pathlib import Path
+          model = Path('vits-piper-en_US-libritts_r-medium/en_US-libritts_r-medium.onnx')
+          def rv(b,i):
+              r=s=0
+              while True:
+                  c=b[i];i+=1;r|=(c&127)<<s;s+=7
+                  if c<128: return r,i
+          def wv(n):
+              o=bytearray()
+              while True:
+                  c=n&127;n>>=7
+                  o.append(c|(128 if n else 0))
+                  if not n: return bytes(o)
+          def fields(b):
+              i=0
+              while i<len(b):
+                  st=i;t,i=rv(b,i);f,w=t>>3,t&7
+                  if w==0: v,i=rv(b,i)
+                  elif w==2:
+                      n,i=rv(b,i);v=b[i:i+n];i+=n
+                  elif w in(1,5):
+                      n=8 if w==1 else 4;v=b[i:i+n];i+=n
+                  else: raise ValueError(w)
+                  yield f,w,v,b[st:i]
+          def ld(f,v): return wv(f<<3|2)+wv(len(v))+v
+          def iv(f,v): return wv(f<<3)+wv(v)
+          src=model.read_bytes()
+          out=bytearray();count=0
+          for f,w,v,raw in fields(src):
+              if f!=7: out+=raw;continue
+              casts=bytearray();rest=bytearray()
+              for gf,gw,gv,graw in fields(v):
+                  if gf!=5: rest+=graw;continue
+                  t=list(fields(gv));d={x[0]:x[2] for x in t}
+                  data=d.get(9) or d.get(4)
+                  if d.get(2)!=1 or data is None or len(data)<4096: rest+=graw;continue
+                  a=np.frombuffer(data,'<f4')
+                  if np.abs(a).max()>65000: rest+=graw;continue
+                  name=bytes(d[8]);h=name+b'_h';count+=1
+                  new=b''.join(x[3] for x in t if x[0] not in(2,4,8,9))+iv(2,10)+ld(8,h)+ld(9,a.astype('<f2').tobytes())
+                  rest+=ld(5,new)
+                  attr=ld(1,b'to')+iv(3,1)+iv(20,2)
+                  casts+=ld(1,ld(1,h)+ld(2,name)+ld(3,name+b'_cast')+ld(4,b'Cast')+ld(5,attr))
+              out+=ld(7,bytes(casts+rest))
+          if count < 100:
+              raise SystemExit(f'only {count} weights converted, nothing published')
+          model.write_bytes(out)
+          print('half precision:', count, len(src), '->', len(out))
+          PY
+          pip install -q numpy
+          python3 fp16.py
           cat > pack.py <<'PY'
           import hashlib, json, os, zipfile
           from pathlib import Path
@@ -43,10 +96,13 @@ jobs:
               with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
                   for src, arc in files:
                       z.write(src, arc)
+              size = path.stat().st_size
+              installed = sum(Path(s).stat().st_size for s, _ in files)
+              print(f"{name}: download {size / 1e6:.1f} MB, installed {installed / 1e6:.1f} MB")
               return {
                   "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
-                  "sizeBytes": path.stat().st_size,
-                  "installedBytes": sum(Path(s).stat().st_size for s, _ in files),
+                  "sizeBytes": size,
+                  "installedBytes": installed,
                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
               }
 
@@ -61,12 +117,21 @@ jobs:
               engines[abi] = pack(f"engine-{abi}.zip", libs)
 
           root = Path("vits-piper-en_US-libritts_r-medium")
-          files = [(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob("*"))
-                   if p.is_file() and "test_wavs" not in p.parts]
+
+          def needed(p):
+              if not p.is_file() or "test_wavs" in p.parts or p.suffix in (".py", ".sh"):
+                  return False
+              # pronunciation dictionaries: English only
+              return not p.name.endswith("_dict") or p.name == "en_dict"
+
+          if not (root / "espeak-ng-data" / "en_dict").is_file():
+              raise SystemExit("en_dict not found, nothing published")
+          files = [(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob("*")) if needed(p)]
           libri = {"id": "libri", "name": "Standard: Libri",
                    "description": "Fuller, smoother English voice.",
                    "engine": "sherpa", "minRamMb": 3000}
-          libri.update(pack("voice-libri.zip", files))
+          # a new name, so the old zip stays for going back
+          libri.update(pack("voice-libri-2.zip", files))
 
           manifest = {"sherpaVersion": os.environ["SHERPA"], "engines": engines, "voices": [libri]}
           Path("out/voices.json").write_text(json.dumps(manifest, indent=2))
